@@ -25,6 +25,8 @@ enum DiffColors {
     static let lineNo = dyn((0.58, 0.60, 0.64), (0.45, 0.47, 0.52))
     static let text = dyn((0.10, 0.11, 0.13), (0.88, 0.89, 0.91))
     static let divider = dyn((0.82, 0.83, 0.86), (0.28, 0.29, 0.32))
+    static let findHit = dyn((1.0, 0.93, 0.45), (0.85, 0.78, 0.30))
+    static let findCurrent = dyn((1.0, 0.62, 0.15), (1.0, 0.62, 0.15))
 
     static func filler(dark: Bool) -> NSColor {
         let size = NSSize(width: 8, height: 8)
@@ -49,10 +51,35 @@ enum DiffColors {
 // MARK: - 差分ビュー（表示行のみ描画する高速ビュー）
 
 final class DiffView: NSView {
-    var result = DiffResult() { didSet { intraCache = [:]; hOffset = 0; relayout() } }
+    enum Side: Int { case left = 0, right = 1 }
+    struct TextPos: Comparable {
+        var row: Int
+        var col: Int   // UTF-16 インデックス
+        static func < (a: TextPos, b: TextPos) -> Bool { a.row != b.row ? a.row < b.row : a.col < b.col }
+    }
+    struct Hit { var row: Int; var range: NSRange }
+
+    var result = DiffResult() {
+        didSet {
+            intraCache = [:]; hOffset = 0
+            selAnchor = nil; selHead = nil
+            hits = [[], []]; hitsByRow = [[:], [:]]; hitCurrent = [-1, -1]
+            relayout()
+        }
+    }
     var loadingText: String? = "読み込み中…"
     var onNext: (() -> Void)?
     var onPrev: (() -> Void)?
+
+    /// 最後にクリックされた側（検索対象の既定）
+    private(set) var activeSide: Side = .right
+    private var clicked = false
+    private var selSide: Side = .right
+    private var selAnchor: TextPos?
+    private var selHead: TextPos?
+    private(set) var hits: [[Hit]] = [[], []]
+    private var hitsByRow: [[Int: [Int]]] = [[:], [:]]
+    private(set) var hitCurrent: [Int] = [-1, -1]
 
     let font = NSFont.monospacedSystemFont(ofSize: 12.5, weight: .regular)
     let numFont = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
@@ -191,12 +218,31 @@ final class DiffView: NSView {
         guard clip.width > 0 else { return }
 
         let attr = NSMutableAttributedString(string: text, attributes: [.font: font, .foregroundColor: DiffColors.text])
+        let len = attr.length
         if row.kind == .change, row.left != nil, row.right != nil {
             let ranges = intra(i, row)
             let color = left ? DiffColors.delIntra : DiffColors.addIntra
-            let len = attr.length
             for r in (left ? ranges.0 : ranges.1) where r.location + r.length <= len {
                 attr.addAttribute(.backgroundColor, value: color, range: r)
+            }
+        }
+        let side: Side = left ? .left : .right
+        if let idxs = hitsByRow[side.rawValue][i] {
+            let cur = hitCurrent[side.rawValue]
+            for h in idxs {
+                let r = hits[side.rawValue][h].range
+                guard r.location + r.length <= len else { continue }
+                attr.addAttributes([.backgroundColor: h == cur ? DiffColors.findCurrent : DiffColors.findHit,
+                                    .foregroundColor: NSColor.black], range: r)
+            }
+        }
+        if selSide == side, let (a, b) = orderedSelection(), a.row <= i, i <= b.row {
+            let s = i == a.row ? min(a.col, len) : 0
+            let e = i == b.row ? min(b.col, len) : len
+            if e > s {
+                let focused = window?.isKeyWindow == true && window?.firstResponder === self
+                attr.addAttributes([.backgroundColor: focused ? NSColor.selectedTextBackgroundColor : NSColor.unemphasizedSelectedTextBackgroundColor,
+                                    .foregroundColor: NSColor.selectedTextColor], range: NSRange(location: s, length: e - s))
             }
         }
         NSGraphicsContext.saveGraphicsState()
@@ -210,6 +256,211 @@ final class DiffView: NSView {
         let r = IntraDiff.compute(row.left ?? "", row.right ?? "")
         intraCache[i] = r
         return r
+    }
+
+    // MARK: テキスト選択
+
+    private var half: CGFloat { floor(bounds.width / 2) }
+    private func textX(_ side: Side) -> CGFloat { (side == .left ? 0 : half + 1) + gutterW + signW + 4 }
+    private var textW: CGFloat { half - gutterW - signW - 8 }
+
+    func text(_ row: Int, _ side: Side) -> String? {
+        guard row >= 0, row < result.rows.count else { return nil }
+        let r = result.rows[row]
+        if r.kind == .hunk { return nil }
+        return side == .left ? r.left : r.right
+    }
+
+    private func ctLine(_ text: String) -> CTLine {
+        CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: [.font: font]))
+    }
+
+    private func caretIndex(_ text: String, x: CGFloat) -> Int {
+        let n = (text as NSString).length
+        if x <= 0 || n == 0 { return 0 }
+        let idx = CTLineGetStringIndexForPosition(ctLine(text), CGPoint(x: x, y: 0))
+        return idx == kCFNotFound ? n : min(max(0, idx), n)
+    }
+
+    private func hit(_ p: NSPoint, _ side: Side) -> TextPos {
+        let count = result.rows.count
+        guard count > 0 else { return TextPos(row: 0, col: 0) }
+        if p.y < 0 { return TextPos(row: 0, col: 0) }
+        let row = Int(p.y / lineH)
+        if row >= count { return TextPos(row: count - 1, col: ((text(count - 1, side) ?? "") as NSString).length) }
+        return TextPos(row: row, col: caretIndex(text(row, side) ?? "", x: p.x - textX(side) + hOffset))
+    }
+
+    private func orderedSelection() -> (TextPos, TextPos)? {
+        guard let a = selAnchor, let b = selHead, a != b else { return nil }
+        return a < b ? (a, b) : (b, a)
+    }
+
+    private func wordRange(_ text: String, at col: Int) -> NSRange {
+        let ns = text as NSString
+        let n = ns.length
+        guard n > 0 else { return NSRange(location: 0, length: 0) }
+        let c = min(col, n - 1)
+        func cls(_ i: Int) -> Int {
+            let u = ns.character(at: i)
+            if u == 32 || u == 9 { return 1 }
+            if u == 95 { return 0 }
+            guard let s = Unicode.Scalar(u) else { return 0 }
+            return CharacterSet.alphanumerics.contains(s) ? 0 : 2
+        }
+        let k = cls(c)
+        if k == 2 { return NSRange(location: c, length: 1) }
+        var s = c, e = c + 1
+        while s > 0 && cls(s - 1) == k { s -= 1 }
+        while e < n && cls(e) == k { e += 1 }
+        return NSRange(location: s, length: e - s)
+    }
+
+    /// 1 行内の選択文字列（検索語の初期値用）
+    func singleLineSelection(_ side: Side) -> String? {
+        guard selSide == side, let (a, b) = orderedSelection(), a.row == b.row, let t = text(a.row, side) else { return nil }
+        let ns = t as NSString
+        let s = min(a.col, ns.length), e = min(b.col, ns.length)
+        return e > s ? ns.substring(with: NSRange(location: s, length: e - s)) : nil
+    }
+
+    /// 検索対象の側：最後にクリックした側。未クリックならマウス位置の側
+    func sideForFind() -> Side {
+        if clicked { return activeSide }
+        if let w = window {
+            let p = convert(w.mouseLocationOutsideOfEventStream, from: nil)
+            if bounds.contains(p) { return p.x < half ? .left : .right }
+        }
+        return activeSide
+    }
+
+    override func resetCursorRects() {
+        addCursorRect(visibleRect, cursor: .iBeam)
+    }
+
+    override func becomeFirstResponder() -> Bool { needsDisplay = true; return true }
+    override func resignFirstResponder() -> Bool { needsDisplay = true; return true }
+
+    override func mouseDown(with e: NSEvent) {
+        window?.makeFirstResponder(self)
+        guard !result.rows.isEmpty else { return }
+        let p = convert(e.locationInWindow, from: nil)
+        let side: Side = p.x < half ? .left : .right
+        activeSide = side
+        clicked = true
+        let pos = hit(p, side)
+        switch e.clickCount {
+        case 1:
+            if e.modifierFlags.contains(.shift), selSide == side, selAnchor != nil {
+                selHead = pos
+            } else {
+                selSide = side; selAnchor = pos; selHead = pos
+            }
+        case 2:
+            let w = wordRange(text(pos.row, side) ?? "", at: pos.col)
+            selSide = side
+            selAnchor = TextPos(row: pos.row, col: w.location)
+            selHead = TextPos(row: pos.row, col: w.location + w.length)
+        default:
+            selSide = side
+            selAnchor = TextPos(row: pos.row, col: 0)
+            selHead = TextPos(row: pos.row, col: ((text(pos.row, side) ?? "") as NSString).length)
+        }
+        needsDisplay = true
+    }
+
+    override func mouseDragged(with e: NSEvent) {
+        guard selAnchor != nil, !result.rows.isEmpty else { return }
+        autoscroll(with: e)
+        let p = convert(e.locationInWindow, from: nil)
+        let x0 = textX(selSide)
+        if p.x > x0 + textW { setHOffset(hOffset + charW * 2) }
+        else if p.x < x0 && hOffset > 0 { setHOffset(hOffset - charW * 2) }
+        selHead = hit(p, selSide)
+        needsDisplay = true
+    }
+
+    @objc func copy(_ sender: Any?) {
+        guard let (a, b) = orderedSelection() else { NSSound.beep(); return }
+        var lines: [String] = []
+        for r in a.row...b.row {
+            guard let t = text(r, selSide) else { continue }   // 空き行・ハンク見出しは含めない
+            let ns = t as NSString
+            let s = r == a.row ? min(a.col, ns.length) : 0
+            let e = r == b.row ? min(b.col, ns.length) : ns.length
+            lines.append(ns.substring(with: NSRange(location: s, length: max(0, e - s))))
+        }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(lines.joined(separator: "\n"), forType: .string)
+    }
+
+    override func selectAll(_ sender: Any?) {
+        guard !result.rows.isEmpty else { return }
+        selSide = activeSide
+        let last = result.rows.count - 1
+        selAnchor = TextPos(row: 0, col: 0)
+        selHead = TextPos(row: last, col: ((text(last, selSide) ?? "") as NSString).length)
+        needsDisplay = true
+    }
+
+    // MARK: 検索
+
+    /// 検索を実行し、表示位置以降の最初の一致を現在位置にする。一致数を返す
+    @discardableResult
+    func find(_ q: String, side: Side) -> Int {
+        let s = side.rawValue
+        var list: [Hit] = []
+        var byRow: [Int: [Int]] = [:]
+        if !q.isEmpty {
+            for (i, row) in result.rows.enumerated() where row.kind != .hunk {
+                guard let t = side == .left ? row.left : row.right, !t.isEmpty else { continue }
+                let ns = t as NSString
+                var from = 0
+                while from < ns.length {
+                    let f = ns.range(of: q, options: [.caseInsensitive], range: NSRange(location: from, length: ns.length - from))
+                    if f.location == NSNotFound { break }
+                    byRow[i, default: []].append(list.count)
+                    list.append(Hit(row: i, range: f))
+                    from = f.location + max(1, f.length)
+                }
+            }
+        }
+        hits[s] = list
+        hitsByRow[s] = byRow
+        let top = Int(visibleRect.minY / lineH)
+        hitCurrent[s] = list.isEmpty ? -1 : (list.firstIndex { $0.row >= top } ?? 0)
+        needsDisplay = true
+        return list.count
+    }
+
+    func clearFind(_ side: Side) {
+        hits[side.rawValue] = []; hitsByRow[side.rawValue] = [:]; hitCurrent[side.rawValue] = -1
+        needsDisplay = true
+    }
+
+    func findStep(_ side: Side, _ dir: Int) {
+        let s = side.rawValue
+        let n = hits[s].count
+        guard n > 0 else { NSSound.beep(); return }
+        hitCurrent[s] = ((hitCurrent[s] + dir) % n + n) % n
+        revealCurrent(side)
+        needsDisplay = true
+    }
+
+    func revealCurrent(_ side: Side) {
+        let s = side.rawValue
+        guard hitCurrent[s] >= 0, let sv = enclosingScrollView else { return }
+        let h = hits[s][hitCurrent[s]]
+        let vis = sv.contentView.bounds
+        let y = CGFloat(h.row) * lineH
+        if y < vis.minY || y + lineH > vis.maxY { scroll(toY: y - vis.height / 3) }
+        if let t = text(h.row, side) {
+            let line = ctLine(t)
+            let x1 = CTLineGetOffsetForStringIndex(line, h.range.location, nil)
+            let x2 = CTLineGetOffsetForStringIndex(line, h.range.location + h.range.length, nil)
+            if x1 < hOffset || x2 > hOffset + textW { setHOffset(x1 - textW / 3) }
+        }
     }
 
     // MARK: スクロール・キー操作
@@ -334,13 +585,111 @@ final class PaneHeader: NSView {
     }
 }
 
+// MARK: - 検索バー（左右それぞれ）
+
+final class FindBar: NSView, NSSearchFieldDelegate {
+    let side: DiffView.Side
+    let field = NSSearchField()
+    private let countLabel = NSTextField(labelWithString: "")
+    var onChange: (() -> Void)?
+    var onStep: ((Int) -> Void)?
+    var onClose: (() -> Void)?
+
+    init(side: DiffView.Side) {
+        self.side = side
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        isHidden = true
+
+        let label = NSTextField(labelWithString: side == .left ? "− 左を検索" : "+ 右を検索")
+        label.font = NSFont.systemFont(ofSize: 11, weight: .bold)
+        label.textColor = side == .left ? DiffColors.delSign : DiffColors.addSign
+        field.placeholderString = "検索"
+        field.delegate = self
+        field.controlSize = .small
+        field.font = NSFont.systemFont(ofSize: 12)
+        field.sendsSearchStringImmediately = true
+        field.translatesAutoresizingMaskIntoConstraints = false
+        countLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        countLabel.textColor = .secondaryLabelColor
+        let prev = NSButton(image: NSImage(systemSymbolName: "chevron.up", accessibilityDescription: "前へ")!, target: self, action: #selector(prevHit))
+        let next = NSButton(image: NSImage(systemSymbolName: "chevron.down", accessibilityDescription: "次へ")!, target: self, action: #selector(nextHit))
+        let close = NSButton(title: "完了", target: self, action: #selector(closeBar))
+        prev.toolTip = "前を検索（⇧Enter / ⇧⌘G）"
+        next.toolTip = "次を検索（Enter / ⌘G）"
+        for b in [prev, next, close] { b.controlSize = .small; b.bezelStyle = .rounded }
+
+        let stack = NSStackView(views: [label, field, countLabel, prev, next, NSView(), close])
+        stack.orientation = .horizontal
+        stack.spacing = 8
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            stack.centerYAnchor.constraint(equalTo: centerYAnchor),
+            field.widthAnchor.constraint(greaterThanOrEqualToConstant: 140),
+            field.widthAnchor.constraint(lessThanOrEqualToConstant: 320),
+        ])
+        let w = field.widthAnchor.constraint(equalToConstant: 320)
+        w.priority = .defaultLow
+        w.isActive = true
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func draw(_ dirty: NSRect) {
+        DiffColors.gutter.setFill(); bounds.fill()
+        DiffColors.divider.setFill()
+        NSRect(x: 0, y: 0, width: bounds.width, height: 1).fill()
+    }
+
+    var isEditing: Bool {
+        guard let tv = window?.firstResponder as? NSTextView else { return false }
+        return tv.delegate as? NSSearchField === field
+    }
+
+    func setCount(current: Int, total: Int) {
+        if field.stringValue.isEmpty { countLabel.stringValue = ""; countLabel.textColor = .secondaryLabelColor }
+        else if total == 0 { countLabel.stringValue = "見つかりません"; countLabel.textColor = .systemRed }
+        else { countLabel.stringValue = "\(current + 1) / \(total)"; countLabel.textColor = .secondaryLabelColor }
+    }
+
+    func controlTextDidChange(_ obj: Notification) { onChange?() }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy sel: Selector) -> Bool {
+        switch sel {
+        case #selector(NSResponder.insertNewline(_:)):
+            onStep?(NSApp.currentEvent?.modifierFlags.contains(.shift) == true ? -1 : 1); return true
+        case #selector(NSResponder.cancelOperation(_:)):
+            onClose?(); return true
+        default:
+            return false
+        }
+    }
+
+    @objc private func prevHit() { onStep?(-1) }
+    @objc private func nextHit() { onStep?(1) }
+    @objc private func closeBar() { onClose?() }
+}
+
 // MARK: - ウィンドウ
 
 final class DiffWindow: NSWindow {
     override func sendEvent(_ event: NSEvent) {
-        if event.type == .keyDown && event.keyCode == 53 {
-            close()
-            return
+        if event.type == .keyDown, let ctl = windowController as? DiffWindowController {
+            let mods = event.modifierFlags.intersection([.command, .control, .option])
+            if event.keyCode == 53 {
+                if !ctl.handleEscape() { close() }
+                return
+            }
+            if event.keyCode == 3 && (mods == .control || mods == .command) {   // Ctrl+F / ⌘F
+                ctl.showFind()
+                return
+            }
+            if event.keyCode == 5 && mods == .command {   // ⌘G / ⇧⌘G
+                ctl.findStepActive(event.modifierFlags.contains(.shift) ? -1 : 1)
+                return
+            }
         }
         super.sendEvent(event)
     }
@@ -361,6 +710,10 @@ final class DiffWindowController: NSWindowController, NSWindowDelegate {
     private let statLabel = NSTextField(labelWithString: "")
     private let modeSeg = NSSegmentedControl(labels: ["ファイル全体", "変更箇所のみ"], trackingMode: .selectOne, target: nil, action: nil)
     private let posLabel = NSTextField(labelWithString: "")
+    private let findRow = NSView()
+    private let leftBar = FindBar(side: .left)
+    private let rightBar = FindBar(side: .right)
+    private var findRowH: NSLayoutConstraint!
     private var full: Bool
     private var gen = 0
     private var lastJump: (index: Int, y: CGFloat)?
@@ -421,7 +774,7 @@ final class DiffWindowController: NSWindowController, NSWindowDelegate {
         next.toolTip = "N / J / ⌥↓"
         posLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         posLabel.textColor = .secondaryLabelColor
-        let hint = NSTextField(labelWithString: "ESC で閉じる")
+        let hint = NSTextField(labelWithString: "⌃F 検索 ・ ESC で閉じる")
         hint.font = NSFont.systemFont(ofSize: 11)
         hint.textColor = .tertiaryLabelColor
 
@@ -463,8 +816,29 @@ final class DiffWindowController: NSWindowController, NSWindowDelegate {
         diffView.onNext = { [weak self] in self?.nextChange() }
         diffView.onPrev = { [weak self] in self?.prevChange() }
 
+        // 検索バー（左右それぞれ）
+        findRow.translatesAutoresizingMaskIntoConstraints = false
+        findRow.addSubview(leftBar)
+        findRow.addSubview(rightBar)
+        findRowH = findRow.heightAnchor.constraint(equalToConstant: 0)
+        for b in [leftBar, rightBar] {
+            b.onChange = { [weak self] in self?.runFind(b.side, reveal: true) }
+            b.onStep = { [weak self] d in self?.findStep(b.side, d) }
+            b.onClose = { [weak self] in self?.closeFind(b.side) }
+        }
+        NSLayoutConstraint.activate([
+            leftBar.topAnchor.constraint(equalTo: findRow.topAnchor),
+            leftBar.bottomAnchor.constraint(equalTo: findRow.bottomAnchor),
+            leftBar.leadingAnchor.constraint(equalTo: findRow.leadingAnchor),
+            leftBar.trailingAnchor.constraint(equalTo: findRow.centerXAnchor),
+            rightBar.topAnchor.constraint(equalTo: findRow.topAnchor),
+            rightBar.bottomAnchor.constraint(equalTo: findRow.bottomAnchor),
+            rightBar.leadingAnchor.constraint(equalTo: findRow.centerXAnchor, constant: 1),
+            rightBar.trailingAnchor.constraint(equalTo: findRow.trailingAnchor),
+        ])
+
         let sep = NSBox(); sep.boxType = .separator; sep.translatesAutoresizingMaskIntoConstraints = false
-        [header, sep, pane, scroll, ruler].forEach { content.addSubview($0) }
+        [header, sep, pane, findRow, scroll, ruler].forEach { content.addSubview($0) }
         NSLayoutConstraint.activate([
             header.topAnchor.constraint(equalTo: content.topAnchor),
             header.leadingAnchor.constraint(equalTo: content.leadingAnchor),
@@ -477,7 +851,11 @@ final class DiffWindowController: NSWindowController, NSWindowDelegate {
             pane.leadingAnchor.constraint(equalTo: content.leadingAnchor),
             pane.trailingAnchor.constraint(equalTo: scroll.trailingAnchor),
             pane.heightAnchor.constraint(equalToConstant: 28),
-            scroll.topAnchor.constraint(equalTo: pane.bottomAnchor),
+            findRow.topAnchor.constraint(equalTo: pane.bottomAnchor),
+            findRow.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            findRow.trailingAnchor.constraint(equalTo: scroll.trailingAnchor),
+            findRowH,
+            scroll.topAnchor.constraint(equalTo: findRow.bottomAnchor),
             scroll.leadingAnchor.constraint(equalTo: content.leadingAnchor),
             scroll.bottomAnchor.constraint(equalTo: content.bottomAnchor),
             ruler.topAnchor.constraint(equalTo: pane.topAnchor),
@@ -516,6 +894,7 @@ final class DiffWindowController: NSWindowController, NSWindowDelegate {
                 self.lastJump = nil
                 self.updateStats()
                 self.ruler.needsDisplay = true
+                for b in [self.leftBar, self.rightBar] where !b.isHidden { self.runFind(b.side, reveal: false) }
                 if full, let b = res.blocks.first {
                     self.scrollToBlock(0, b)
                 } else {
@@ -568,6 +947,55 @@ final class DiffWindowController: NSWindowController, NSWindowDelegate {
         }
         guard let t = target else { NSSound.beep(); return }
         scrollToBlock(t, blocks[t])
+    }
+
+    // MARK: 検索
+
+    private func bar(_ side: DiffView.Side) -> FindBar { side == .left ? leftBar : rightBar }
+
+    func showFind() {
+        let side = leftBar.isEditing ? .left : (rightBar.isEditing ? .right : diffView.sideForFind())
+        let b = bar(side)
+        if let s = diffView.singleLineSelection(side), !b.isEditing { b.field.stringValue = s }
+        if b.isHidden {
+            b.isHidden = false
+            findRowH.constant = 34
+        }
+        window?.makeFirstResponder(b.field)
+        runFind(side, reveal: true)
+    }
+
+    private func runFind(_ side: DiffView.Side, reveal: Bool) {
+        let b = bar(side)
+        let n = diffView.find(b.field.stringValue, side: side)
+        if reveal { diffView.revealCurrent(side) }
+        b.setCount(current: diffView.hitCurrent[side.rawValue], total: n)
+    }
+
+    private func findStep(_ side: DiffView.Side, _ dir: Int) {
+        diffView.findStep(side, dir)
+        bar(side).setCount(current: diffView.hitCurrent[side.rawValue], total: diffView.hits[side.rawValue].count)
+    }
+
+    func findStepActive(_ dir: Int) {
+        let side = leftBar.isEditing ? .left : (rightBar.isEditing ? .right : diffView.sideForFind())
+        if bar(side).isHidden { showFind() } else { findStep(side, dir) }
+    }
+
+    private func closeFind(_ side: DiffView.Side) {
+        bar(side).isHidden = true
+        diffView.clearFind(side)
+        if leftBar.isHidden && rightBar.isHidden { findRowH.constant = 0 }
+        window?.makeFirstResponder(diffView)
+    }
+
+    /// ESC: 検索欄の編集中ならその検索バーを閉じる
+    func handleEscape() -> Bool {
+        for b in [leftBar, rightBar] where b.isEditing {
+            closeFind(b.side)
+            return true
+        }
+        return false
     }
 
     func windowWillClose(_ notification: Notification) {
