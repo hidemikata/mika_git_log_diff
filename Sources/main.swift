@@ -2,15 +2,20 @@ import AppKit
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     var main: MainWindowController?
-    private var launched = false
+    private var openRequested = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         buildMenu()
-        launched = true
-        if main == nil {
-            if let p = argumentPath() ?? cwdPath() ?? lastRepo(), let top = Git.topLevel(of: p) {
-                open(top)
-            } else {
+        if main == nil && !openRequested {
+            if let p = argumentPath() ?? cwdPath() ?? lastRepo() {
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let top = Git.topLevel(of: p)
+                    DispatchQueue.main.async {
+                        guard self.main == nil && !self.openRequested else { return }
+                        if let top = top { self.open(top) } else { self.chooseRepository() }
+                    }
+                }
+            } else if main == nil && !openRequested {
                 chooseRepository()
             }
         }
@@ -19,8 +24,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Finder / Dock へのフォルダのドロップ、`open -a MikaGitLogDiff <dir>`
     func application(_ application: NSApplication, open urls: [URL]) {
-        guard let u = urls.first, let top = Git.topLevel(of: u.path) else { return }
-        open(top)
+        openRequested = true
+        guard let u = urls.first else { return }
+        DispatchQueue.global(qos: .userInitiated).async {
+            guard let top = Git.topLevel(of: u.path) else {
+                DispatchQueue.main.async {
+                    if self.main == nil { self.chooseRepository() }
+                }
+                return
+            }
+            DispatchQueue.main.async { self.open(top) }
+        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
@@ -39,7 +53,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func argumentPath() -> String? {
-        var args = Array(CommandLine.arguments.dropFirst())
+        let args = Array(CommandLine.arguments.dropFirst())
         var i = 0
         var result: String?
         while i < args.count {
@@ -54,7 +68,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             i += 1
         }
-        args.removeAll()
         return result
     }
 
@@ -82,6 +95,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let alert = NSAlert()
             alert.messageText = "Git リポジトリではありません"
             alert.informativeText = url.path
+            if Git.isDubiousOwnership(path: url.path) {
+                let path = url.path.replacingOccurrences(of: "'", with: "'\\''")
+                alert.informativeText = "所有者が現在のユーザーと異なるため git が拒否しています。次を実行すると許可できます:\n\ngit config --global --add safe.directory '\(path)'"
+            }
             alert.runModal()
         }
     }

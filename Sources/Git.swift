@@ -59,6 +59,21 @@ enum Git {
         return s
     }
 
+    static func isDubiousOwnership(path: String) -> Bool {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: executable)
+        p.arguments = ["-C", path] + baseArgs + ["rev-parse", "--show-toplevel"]
+        p.environment = environment
+        p.standardOutput = FileHandle.nullDevice
+        let err = Pipe()
+        p.standardError = err
+        p.standardInput = FileHandle.nullDevice
+        do { try p.run() } catch { return false }
+        let data = err.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return String(decoding: data, as: UTF8.self).contains("dubious ownership")
+    }
+
     /// 現在のブランチ名（デタッチ時は nil とハッシュ）
     static func currentBranch(repo: String) -> (name: String?, head: String?) {
         let name = string(["symbolic-ref", "--short", "-q", "HEAD"], repo: repo)
