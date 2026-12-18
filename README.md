@@ -36,6 +36,10 @@ Developer ID で署名・公証する場合:
 DEVELOPER_ID="Developer ID Application: NAME (TEAMID)" NOTARY_PROFILE=profile ./dist.sh
 ```
 
+## テスト
+
+`./scripts/test.sh` で Diff・Log・Git の純ロジックをテストします。macOS と `swiftc` が必要です。AppKit 部分の UI は対象外です。
+
 ## 使い方
 
 ```sh

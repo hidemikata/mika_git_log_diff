@@ -31,13 +31,13 @@ struct DiffResult {
 enum DiffParser {
     static func parse(_ data: Data, full: Bool) -> DiffResult {
         var res = DiffResult()
-        let utf8 = String(data: data, encoding: .utf8) != nil
-        let sjis = !utf8 && String(data: data, encoding: .shiftJIS) != nil
 
+        // 文字コードは行ごとに判定する（新旧で UTF-8 / Shift_JIS が混在するコミットに対応）
         func decode(_ b: Data.SubSequence) -> String {
             var s: String
-            if utf8 { s = String(decoding: b, as: UTF8.self) }
-            else if sjis { s = String(data: Data(b), encoding: .shiftJIS) ?? String(decoding: b, as: UTF8.self) }
+            let d = Data(b)
+            if let u = String(data: d, encoding: .utf8) { s = u }
+            else if let j = String(data: d, encoding: .shiftJIS) { s = j }
             else { s = String(decoding: b, as: UTF8.self) }
             if s.hasSuffix("\r") { s.removeLast() }
             return expandTabs(s)

@@ -30,6 +30,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let m = main {
             if m.repo == repo { m.window?.makeKeyAndOrderFront(nil); return }
             m.window?.delegate = nil
+            m.shutdown()
             m.close()
         }
         let m = MainWindowController(repo: repo)
