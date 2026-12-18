@@ -73,9 +73,16 @@ enum Git {
 
     /// 参照の状態のシグネチャ（変化検知用）
     static func refsSignature(repo: String) -> String {
-        let a = run(["show-ref", "--head"], repo: repo).data
+        let a = String(decoding: run(["show-ref", "--head"], repo: repo).data, as: UTF8.self)
+            .components(separatedBy: "\n")
+            .filter { line in
+                guard let space = line.firstIndex(of: " ") else { return true }
+                let ref = line[line.index(after: space)...]
+                return ref != "refs/stash" && !ref.hasPrefix("refs/notes/") && !ref.hasPrefix("refs/prefetch/")
+            }
+            .joined(separator: "\n")
         let b = run(["symbolic-ref", "-q", "HEAD"], repo: repo).data
-        return String(decoding: a + b, as: UTF8.self)
+        return a + String(decoding: b, as: UTF8.self)
     }
 
     static func changedFiles(repo: String, hash: String, parent: String?) -> [FileChange] {
