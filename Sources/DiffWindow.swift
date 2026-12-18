@@ -1,4 +1,5 @@
 import AppKit
+import UniformTypeIdentifiers
 
 // MARK: - 配色
 
@@ -752,7 +753,9 @@ final class DiffWindowController: NSWindowController, NSWindowDelegate {
         // ヘッダー
         let header = NSView()
         header.translatesAutoresizingMaskIntoConstraints = false
-        let icon = NSImageView(image: NSWorkspace.shared.icon(forFile: (file.path as NSString).lastPathComponent))
+        let ext = (file.path as NSString).pathExtension.lowercased()
+        let type = ext.isEmpty ? UTType.data : (UTType(filenameExtension: ext) ?? .data)
+        let icon = NSImageView(image: NSWorkspace.shared.icon(for: type))
         icon.translatesAutoresizingMaskIntoConstraints = false
         let title = NSTextField(labelWithString: file.path)
         title.font = NSFont.systemFont(ofSize: 15, weight: .bold)
