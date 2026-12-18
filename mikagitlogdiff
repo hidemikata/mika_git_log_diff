@@ -1,7 +1,7 @@
 #!/bin/bash
 # 使い方: mikagitlogdiff [リポジトリのパス]   （省略時はカレントディレクトリ）
-DIR="${1:-$PWD}"
-DIR="$(cd "$DIR" 2>/dev/null && pwd)" || { echo "ディレクトリが見つかりません: $1" >&2; exit 1; }
+ARG="${1:-$PWD}"
+DIR="$(cd "$ARG" 2>/dev/null && pwd)" || { echo "ディレクトリが見つかりません: $ARG" >&2; exit 1; }
 TOP="$(git -C "$DIR" rev-parse --show-toplevel 2>/dev/null)" || { echo "Git リポジトリではありません: $DIR" >&2; exit 1; }
 SELF="$(readlink -f "$0" 2>/dev/null || echo "$0")"
 APP="$(cd "$(dirname "$SELF")" && pwd)/build/MikaGitLogDiff.app"
