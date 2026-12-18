@@ -51,6 +51,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTableV
     }
     required init?(coder: NSCoder) { fatalError() }
 
+    /// ウィンドウを閉じずに破棄する場合（リポジトリ切替）の後始末
+    func shutdown() {
+        loader?.cancel()
+        NotificationCenter.default.removeObserver(self)
+    }
+
     // MARK: - UI 構築
 
     private func buildUI() {

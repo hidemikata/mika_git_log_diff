@@ -122,6 +122,8 @@ final class LogLoader {
                 DispatchQueue.main.async { done() }
                 return
             }
+            // run() 前に cancel() が呼ばれていた場合、terminate されていないのでここで止める
+            if isCancelled, p.isRunning { p.terminate() }
             let fh = out.fileHandleForReading
             let builder = GraphBuilder()
             var buf = [UInt8]()
@@ -162,6 +164,8 @@ final class LogLoader {
                 }
             }
             if !isCancelled { flush() }
+            // 読み取りを打ち切った場合、git がパイプ書き込みで詰まったまま残らないようにする
+            if isCancelled, p.isRunning { p.terminate() }
             p.waitUntilExit()
             DispatchQueue.main.async { if !self.isCancelled { done() } }
         }
