@@ -217,13 +217,32 @@ final class DiffView: NSView {
         let clip = NSRect(x: tx, y: y, width: max(0, x0 + w - tx - 4), height: lineH)
         guard clip.width > 0 else { return }
 
-        let attr = NSMutableAttributedString(string: text, attributes: [.font: font, .foregroundColor: DiffColors.text])
-        let len = attr.length
+        let ns = text as NSString
+        let len = ns.length
+        // 表示範囲だけを切り出して描画する(超長行対策)
+        let columns = max(1, Int(ceil(clip.width / charW)))
+        var slice = NSRange(location: 0, length: len)
+        if len > columns * 4 + 128 {
+            let start = min(len, max(0, Int(hOffset / charW) - columns * 2 - 64))
+            let end = min(len, max(start, Int(hOffset / charW) + columns * 2 + 64))
+            let safeStart = start < len ? ns.rangeOfComposedCharacterSequence(at: start).location : len
+            let safeEnd = end < len ? NSMaxRange(ns.rangeOfComposedCharacterSequence(at: end)) : len
+            slice = NSRange(location: safeStart, length: safeEnd - safeStart)
+            if slice.location > 0 && !text.utf16.prefix(slice.location).allSatisfy({ $0 < 0x80 }) {
+                slice = NSRange(location: 0, length: len)
+            }
+        }
+        let attr = NSMutableAttributedString(string: ns.substring(with: slice), attributes: [.font: font, .foregroundColor: DiffColors.text])
+        func localRange(_ range: NSRange) -> NSRange? {
+            let intersection = NSIntersectionRange(range, slice)
+            guard intersection.length > 0 else { return nil }
+            return NSRange(location: intersection.location - slice.location, length: intersection.length)
+        }
         if row.kind == .change, row.left != nil, row.right != nil {
             let ranges = intra(i, row)
             let color = left ? DiffColors.delIntra : DiffColors.addIntra
             for r in (left ? ranges.0 : ranges.1) where r.location + r.length <= len {
-                attr.addAttribute(.backgroundColor, value: color, range: r)
+                if let local = localRange(r) { attr.addAttribute(.backgroundColor, value: color, range: local) }
             }
         }
         let side: Side = left ? .left : .right
@@ -232,26 +251,30 @@ final class DiffView: NSView {
             for h in idxs {
                 let r = hits[side.rawValue][h].range
                 guard r.location + r.length <= len else { continue }
-                attr.addAttributes([.backgroundColor: h == cur ? DiffColors.findCurrent : DiffColors.findHit,
-                                    .foregroundColor: NSColor.black], range: r)
+                if let local = localRange(r) {
+                    attr.addAttributes([.backgroundColor: h == cur ? DiffColors.findCurrent : DiffColors.findHit,
+                                        .foregroundColor: NSColor.black], range: local)
+                }
             }
         }
         if selSide == side, let (a, b) = orderedSelection(), a.row <= i, i <= b.row {
             let s = i == a.row ? min(a.col, len) : 0
             let e = i == b.row ? min(b.col, len) : len
-            if e > s {
+            if e > s, let local = localRange(NSRange(location: s, length: e - s)) {
                 let focused = window?.isKeyWindow == true && window?.firstResponder === self
                 attr.addAttributes([.backgroundColor: focused ? NSColor.selectedTextBackgroundColor : NSColor.unemphasizedSelectedTextBackgroundColor,
-                                    .foregroundColor: NSColor.selectedTextColor], range: NSRange(location: s, length: e - s))
+                                    .foregroundColor: NSColor.selectedTextColor], range: local)
             }
         }
         NSGraphicsContext.saveGraphicsState()
         clip.clip()
-        attr.draw(at: NSPoint(x: tx - hOffset, y: y + ascentPad))
+        attr.draw(at: NSPoint(x: tx - hOffset + CGFloat(slice.location) * charW, y: y + ascentPad))
         NSGraphicsContext.restoreGraphicsState()
     }
 
     private func intra(_ i: Int, _ row: DiffRow) -> ([NSRange], [NSRange]) {
+        if ((row.left ?? "") as NSString).length > 20000 { return ([], []) }
+        if ((row.right ?? "") as NSString).length > 20000 { return ([], []) }
         if let c = intraCache[i] { return c }
         let r = IntraDiff.compute(row.left ?? "", row.right ?? "")
         intraCache[i] = r
@@ -716,6 +739,7 @@ final class DiffWindowController: NSWindowController, NSWindowDelegate {
     private var findRowH: NSLayoutConstraint!
     private var full: Bool
     private var gen = 0
+    private var findTimers: [Timer?] = [nil, nil]
     private var lastJump: (index: Int, y: CGFloat)?
 
     static func show(repo: String, commit: Commit, parent: String?, file: FileChange, screen: NSScreen?) {
@@ -822,7 +846,15 @@ final class DiffWindowController: NSWindowController, NSWindowDelegate {
         findRow.addSubview(rightBar)
         findRowH = findRow.heightAnchor.constraint(equalToConstant: 0)
         for b in [leftBar, rightBar] {
-            b.onChange = { [weak self] in self?.runFind(b.side, reveal: true) }
+            b.onChange = { [weak self, weak b] in
+                guard let self, let b else { return }
+                let side = b.side
+                self.findTimers[side.rawValue]?.invalidate()
+                self.findTimers[side.rawValue] = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: false) { [weak self] _ in
+                    self?.findTimers[side.rawValue] = nil
+                    self?.runFind(side, reveal: true)
+                }
+            }
             b.onStep = { [weak self] d in self?.findStep(b.side, d) }
             b.onClose = { [weak self] in self?.closeFind(b.side) }
         }
@@ -879,6 +911,8 @@ final class DiffWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func load() {
+        for timer in findTimers { timer?.invalidate() }
+        findTimers = [nil, nil]
         gen += 1
         let g = gen
         let repo = repo, hash = commit.hash, parent = parent, file = file, full = full
@@ -955,6 +989,8 @@ final class DiffWindowController: NSWindowController, NSWindowDelegate {
 
     func showFind() {
         let side = leftBar.isEditing ? .left : (rightBar.isEditing ? .right : diffView.sideForFind())
+        findTimers[side.rawValue]?.invalidate()
+        findTimers[side.rawValue] = nil
         let b = bar(side)
         if let s = diffView.singleLineSelection(side), !b.isEditing { b.field.stringValue = s }
         if b.isHidden {
@@ -966,6 +1002,8 @@ final class DiffWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func runFind(_ side: DiffView.Side, reveal: Bool) {
+        findTimers[side.rawValue]?.invalidate()
+        findTimers[side.rawValue] = nil
         let b = bar(side)
         let n = diffView.find(b.field.stringValue, side: side)
         if reveal { diffView.revealCurrent(side) }
@@ -973,6 +1011,11 @@ final class DiffWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func findStep(_ side: DiffView.Side, _ dir: Int) {
+        if findTimers[side.rawValue] != nil {
+            findTimers[side.rawValue]?.invalidate()
+            findTimers[side.rawValue] = nil
+            runFind(side, reveal: true)
+        }
         diffView.findStep(side, dir)
         bar(side).setCount(current: diffView.hitCurrent[side.rawValue], total: diffView.hits[side.rawValue].count)
     }
@@ -983,6 +1026,8 @@ final class DiffWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func closeFind(_ side: DiffView.Side) {
+        findTimers[side.rawValue]?.invalidate()
+        findTimers[side.rawValue] = nil
         bar(side).isHidden = true
         diffView.clearFind(side)
         if leftBar.isHidden && rightBar.isHidden { findRowH.constant = 0 }
@@ -999,6 +1044,8 @@ final class DiffWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        for timer in findTimers { timer?.invalidate() }
+        findTimers = [nil, nil]
         NotificationCenter.default.removeObserver(self)
         gen += 1
         DispatchQueue.main.async {
