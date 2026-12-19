@@ -25,7 +25,7 @@ struct GraphRow {
 
 struct Commit {
     let hash: String
-    let parents: [String]
+    var parents: [String]
     let author: String
     let time: Int
     let refs: [Ref]
@@ -109,13 +109,15 @@ final class LogLoader {
         if let p, p.isRunning { p.terminate() }
     }
 
-    func start(repo: String, remotes: Set<String>,
+    /// path を指定すると、そのファイルを変更したコミットだけを読み込む
+    func start(repo: String, path: String? = nil, remotes: Set<String>,
                batch: @escaping ([Commit]) -> Void,
                done: @escaping () -> Void) {
         DispatchQueue.global(qos: .userInitiated).async { [self] in
             let args = ["log", "--exclude=refs/stash", "--exclude=refs/notes/*", "--exclude=refs/prefetch/*",
                         "--all", "--date-order", "--no-color", "--decorate=full",
                         "--format=%H%x1f%P%x1f%an%x1f%at%x1f%D%x1f%s"]
+                + (path.map { ["--parents", "--", ":(literal)" + $0] } ?? [])   // --parents: グラフ用に親を書き換え
             let (p, out) = Git.makeProcess(args, repo: repo)
             lock.lock(); process = p; lock.unlock()
             do { try p.run() } catch {
@@ -131,7 +133,12 @@ final class LogLoader {
 
             func flush() {
                 guard !pending.isEmpty else { return }
-                let b = pending
+                var b = pending
+                if path != nil {
+                    // グラフは書き換え後の親で描き、詳細・差分は本来の親を使う
+                    let real = Git.realParents(b.map(\.hash), repo: repo)
+                    for k in b.indices { if let r = real[b[k].hash] { b[k].parents = r } }
+                }
                 pending = []
                 sent += b.count
                 lastSend = Date()

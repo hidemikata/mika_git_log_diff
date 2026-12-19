@@ -3,12 +3,15 @@ import AppKit
 final class AppDelegate: NSObject, NSApplicationDelegate {
     var main: MainWindowController?
     private var launched = false
+    private var pendingOpen: String?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         buildMenu()
         launched = true
         if main == nil {
-            if let p = argumentPath() ?? cwdPath() ?? lastRepo(), let top = Git.topLevel(of: p) {
+            if let a = pendingOpen ?? argumentPath(), openPath(a) {
+                // 引数のフォルダ／ファイルを開いた
+            } else if let p = cwdPath() ?? lastRepo(), let top = Git.topLevel(of: p) {
                 open(top)
             } else {
                 chooseRepository()
@@ -17,24 +20,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    /// Finder / Dock へのフォルダのドロップ、`open -a MikaGitLogDiff <dir>`
+    /// Finder / Dock へのドロップ、`open -a MikaGitLogDiff <dir|file>`
     func application(_ application: NSApplication, open urls: [URL]) {
-        guard let u = urls.first, let top = Git.topLevel(of: u.path) else { return }
+        guard let u = urls.first else { return }
+        if !launched {
+            pendingOpen = u.path   // 起動時は applicationDidFinishLaunching で開く
+            return
+        }
+        _ = openPath(u.path)
+    }
+
+    /// フォルダならそのリポジトリを、ファイルならそのファイルを変更したコミットだけを表示する
+    @discardableResult
+    func openPath(_ path: String) -> Bool {
+        if let f = Git.fileInRepo(path) {
+            open(f.top, filter: f.rel)
+            return true
+        }
+        guard let top = Git.topLevel(of: path) else { return false }
         open(top)
+        return true
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
-    private func open(_ repo: String) {
+    private func open(_ repo: String, filter: String? = nil) {
         UserDefaults.standard.set(repo, forKey: "LastRepository")
         if let m = main {
-            if m.repo == repo { m.window?.makeKeyAndOrderFront(nil); return }
+            if m.repo == repo {
+                m.setFilter(filter)
+                m.window?.makeKeyAndOrderFront(nil)
+                return
+            }
             m.window?.delegate = nil
             m.close()
         }
         let m = MainWindowController(repo: repo)
         main = m
         m.showWindow(nil)
+        m.setFilter(filter, reload: false)
         m.start()
     }
 
@@ -49,7 +73,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             var isDir: ObjCBool = false
             let path = (a as NSString).expandingTildeInPath
             if FileManager.default.fileExists(atPath: path, isDirectory: &isDir) {
-                result = isDir.boolValue ? path : (path as NSString).deletingLastPathComponent
+                result = path
                 break
             }
             i += 1

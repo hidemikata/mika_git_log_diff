@@ -1,9 +1,15 @@
 #!/bin/bash
-# 使い方: mikagitlogdiff [リポジトリのパス]   （省略時はカレントディレクトリ）
-DIR="${1:-$PWD}"
-DIR="$(cd "$DIR" 2>/dev/null && pwd)" || { echo "ディレクトリが見つかりません: $1" >&2; exit 1; }
-TOP="$(git -C "$DIR" rev-parse --show-toplevel 2>/dev/null)" || { echo "Git リポジトリではありません: $DIR" >&2; exit 1; }
+# 使い方: mikagitlogdiff [リポジトリのパス | ファイルのパス]   （省略時はカレントディレクトリ）
+#   ファイルを指定すると、そのファイルを変更したコミットだけを表示します
+ARG="${1:-$PWD}"
+if [ -f "$ARG" ]; then
+    TARGET="$(cd "$(dirname "$ARG")" && pwd)/$(basename "$ARG")"
+    git -C "$(dirname "$TARGET")" rev-parse --show-toplevel >/dev/null 2>&1 || { echo "Git リポジトリ内のファイルではありません: $ARG" >&2; exit 1; }
+else
+    DIR="$(cd "$ARG" 2>/dev/null && pwd)" || { echo "ディレクトリが見つかりません: $1" >&2; exit 1; }
+    TARGET="$(git -C "$DIR" rev-parse --show-toplevel 2>/dev/null)" || { echo "Git リポジトリではありません: $DIR" >&2; exit 1; }
+fi
 SELF="$(readlink -f "$0" 2>/dev/null || echo "$0")"
 APP="$(cd "$(dirname "$SELF")" && pwd)/build/MikaGitLogDiff.app"
 [ -d "$APP" ] || APP="/Applications/MikaGitLogDiff.app"
-open -n -a "$APP" --args "$TOP"
+open -n -a "$APP" --args "$TARGET"

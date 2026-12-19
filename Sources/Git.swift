@@ -54,6 +54,41 @@ enum Git {
         return String(decoding: r.data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// ファイルパスを (リポジトリのトップ, トップからの相対パス) に変換。ディレクトリやリポジトリ外なら nil
+    static func fileInRepo(_ path: String) -> (top: String, rel: String)? {
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir), !isDir.boolValue else { return nil }
+        let dir = (path as NSString).deletingLastPathComponent
+        guard let s = string(["rev-parse", "--show-toplevel", "--show-prefix"], repo: dir) else { return nil }
+        let lines = s.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        guard let top = lines.first, !top.isEmpty else { return nil }
+        let prefix = lines.count > 1 ? lines[1] : ""
+        return (top, prefix + (path as NSString).lastPathComponent)
+    }
+
+    /// 履歴の単純化を行わない本来の親コミット（hash → parents）
+    static func realParents(_ hashes: [String], repo: String) -> [String: [String]] {
+        guard !hashes.isEmpty else { return [:] }
+        let (p, out) = makeProcess(["rev-list", "--no-walk=unsorted", "--parents", "--stdin"], repo: repo)
+        let inPipe = Pipe()
+        p.standardInput = inPipe
+        do { try p.run() } catch { return [:] }
+        let input = Data((hashes.joined(separator: "\n") + "\n").utf8)
+        DispatchQueue.global(qos: .userInitiated).async {
+            inPipe.fileHandleForWriting.write(input)
+            try? inPipe.fileHandleForWriting.close()
+        }
+        let d = out.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        var r: [String: [String]] = [:]
+        r.reserveCapacity(hashes.count)
+        for line in String(decoding: d, as: UTF8.self).split(separator: "\n") {
+            let f = line.split(separator: " ").map(String.init)
+            if let h = f.first { r[h] = Array(f.dropFirst()) }
+        }
+        return r
+    }
+
     static func topLevel(of path: String) -> String? {
         guard let s = string(["rev-parse", "--show-toplevel"], repo: path), !s.isEmpty else { return nil }
         return s

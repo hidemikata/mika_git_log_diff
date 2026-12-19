@@ -3,6 +3,8 @@ import UniformTypeIdentifiers
 
 final class MainWindowController: NSWindowController, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate, NSTextViewDelegate {
     let repo: String
+    /// 指定時はこのファイル（トップからの相対パス）を変更したコミットだけを表示
+    private(set) var filterPath: String?
 
     // データ
     private var commits: [Commit] = []
@@ -27,6 +29,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTableV
     private let infoView = NSTextView()
     private let branchLabel = NSTextField(labelWithString: "")
     private let countLabel = NSTextField(labelWithString: "")
+    private let filterChip = NSView()
+    private let filterLabel = NSTextField(labelWithString: "")
     private let filesTitle = NSTextField(labelWithString: "変更ファイル")
     private let parentLabel = NSTextField(labelWithString: "比較対象:")
     private let parentSeg = NSSegmentedControl()
@@ -34,7 +38,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTableV
 
     init(repo: String) {
         self.repo = repo
-        let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 840),
+        let win = DropWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 840),
                            styleMask: [.titled, .closable, .miniaturizable, .resizable],
                            backing: .buffered, defer: false)
         win.title = (repo as NSString).lastPathComponent
@@ -43,6 +47,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTableV
         win.isReleasedWhenClosed = false
         super.init(window: win)
         win.delegate = self
+        win.onDropFile = { [weak self] path in self?.dropped(path) }
+        win.registerForDraggedTypes([.fileURL])
         buildUI()
         win.center()
         win.setFrameAutosaveName("MainWindow")
@@ -91,8 +97,31 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTableV
         reload.toolTip = "再読み込み (⌘R)"
         reload.translatesAutoresizingMaskIntoConstraints = false
 
+        // 絞り込み中のファイル
+        filterChip.wantsLayer = true
+        filterChip.layer?.cornerRadius = 7
+        filterChip.layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(0.16).cgColor
+        filterChip.translatesAutoresizingMaskIntoConstraints = false
+        filterChip.isHidden = true
+        let fIcon = NSImageView(image: NSImage(systemSymbolName: "line.3.horizontal.decrease.circle.fill", accessibilityDescription: nil) ?? NSImage())
+        fIcon.contentTintColor = .systemOrange
+        fIcon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
+        fIcon.translatesAutoresizingMaskIntoConstraints = false
+        filterLabel.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+        filterLabel.lineBreakMode = .byTruncatingMiddle
+        filterLabel.isSelectable = true
+        filterLabel.translatesAutoresizingMaskIntoConstraints = false
+        filterLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let fClear = NSButton(image: NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: "絞り込み解除") ?? NSImage(),
+                              target: self, action: #selector(clearFilter))
+        fClear.isBordered = false
+        fClear.contentTintColor = .secondaryLabelColor
+        fClear.toolTip = "絞り込みを解除してすべてのコミットを表示"
+        fClear.translatesAutoresizingMaskIntoConstraints = false
+        [fIcon, filterLabel, fClear].forEach { filterChip.addSubview($0) }
+
         let sep = NSBox(); sep.boxType = .separator; sep.translatesAutoresizingMaskIntoConstraints = false
-        [caption, pill, countLabel, reload, sep].forEach { top.addSubview($0) }
+        [caption, pill, filterChip, countLabel, reload, sep].forEach { top.addSubview($0) }
 
         NSLayoutConstraint.activate([
             caption.leadingAnchor.constraint(equalTo: top.leadingAnchor, constant: 14),
@@ -106,6 +135,17 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTableV
             branchLabel.trailingAnchor.constraint(equalTo: pill.trailingAnchor, constant: -11),
             branchLabel.centerYAnchor.constraint(equalTo: pill.centerYAnchor),
             pill.trailingAnchor.constraint(lessThanOrEqualTo: countLabel.leadingAnchor, constant: -12),
+            filterChip.leadingAnchor.constraint(equalTo: pill.trailingAnchor, constant: 12),
+            filterChip.trailingAnchor.constraint(lessThanOrEqualTo: countLabel.leadingAnchor, constant: -12),
+            filterChip.centerYAnchor.constraint(equalTo: top.centerYAnchor),
+            filterChip.heightAnchor.constraint(equalToConstant: 28),
+            fIcon.leadingAnchor.constraint(equalTo: filterChip.leadingAnchor, constant: 8),
+            fIcon.centerYAnchor.constraint(equalTo: filterChip.centerYAnchor),
+            filterLabel.leadingAnchor.constraint(equalTo: fIcon.trailingAnchor, constant: 6),
+            filterLabel.centerYAnchor.constraint(equalTo: filterChip.centerYAnchor),
+            fClear.leadingAnchor.constraint(equalTo: filterLabel.trailingAnchor, constant: 6),
+            fClear.trailingAnchor.constraint(equalTo: filterChip.trailingAnchor, constant: -6),
+            fClear.centerYAnchor.constraint(equalTo: filterChip.centerYAnchor),
             reload.trailingAnchor.constraint(equalTo: top.trailingAnchor, constant: -12),
             reload.centerYAnchor.constraint(equalTo: top.centerYAnchor),
             countLabel.trailingAnchor.constraint(equalTo: reload.leadingAnchor, constant: -10),
@@ -159,6 +199,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTableV
 
         // ---- コミット詳細 ----
         infoView.isEditable = false
+        infoView.unregisterDraggedTypes()   // ドロップはウインドウで受ける
         infoView.isSelectable = true
         infoView.drawsBackground = true
         infoView.backgroundColor = .textBackgroundColor
@@ -305,6 +346,29 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTableV
 
     func start() { reload() }
 
+    /// ファイルで絞り込む（nil で解除）
+    func setFilter(_ path: String?, reload doReload: Bool = true) {
+        guard path != filterPath else { return }
+        filterPath = path
+        filterChip.isHidden = path == nil
+        filterLabel.stringValue = path.map { "このファイルの変更のみ:  \($0)" } ?? ""
+        filterChip.toolTip = path
+        selectedCommit = nil
+        commitTable.deselectAll(nil)
+        clearDetail()
+        if doReload { reload() }
+    }
+
+    @objc private func clearFilter() { setFilter(nil) }
+
+    private func dropped(_ path: String) {
+        if let f = Git.fileInRepo(path), f.top == repo {
+            setFilter(f.rel)
+        } else {
+            (NSApp.delegate as? AppDelegate)?.openPath(path)
+        }
+    }
+
     @objc func reloadAction(_ sender: Any?) { reload() }
 
     func reload() {
@@ -338,7 +402,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTableV
         firstBatch = true
         loading = true
         countLabel.stringValue = "読み込み中…"
-        l.start(repo: repo, remotes: remotes, batch: { [weak self, weak l] b in
+        l.start(repo: repo, path: filterPath, remotes: remotes, batch: { [weak self, weak l] b in
             guard let self, let l, self.loader === l else { return }
             self.append(b)
         }, done: { [weak self, weak l] in
@@ -381,7 +445,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTableV
 
     private func updateCount() {
         let n = NumberFormatter.localizedString(from: NSNumber(value: commits.count), number: .decimal)
-        countLabel.stringValue = loading ? "\(n) コミット（読み込み中…）" : "\(n) コミット"
+        let fin = !loading && filterPath != nil && commits.isEmpty ? "（このファイルの変更履歴はありません）" : ""
+        countLabel.stringValue = loading ? "\(n) コミット（読み込み中…）" : "\(n) コミット" + fin
     }
 
     private func select(row: Int) {
@@ -573,7 +638,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTableV
                 self.files = f
                 self.filesOwner = (hash, parent)
                 self.fileTable.reloadData()
-                if !f.isEmpty { self.fileTable.scrollRowToVisible(0) }
+                if let fp = self.filterPath, let r = f.firstIndex(where: { $0.path == fp || $0.oldPath == fp }) {
+                    self.fileTable.selectRowIndexes([r], byExtendingSelection: false)
+                    self.fileTable.scrollRowToVisible(r)
+                } else if !f.isEmpty { self.fileTable.scrollRowToVisible(0) }
                 let a = f.compactMap { $0.adds }.filter { $0 > 0 }.reduce(0, +)
                 let d = f.compactMap { $0.dels }.filter { $0 > 0 }.reduce(0, +)
                 self.filesTitle.stringValue = "変更ファイル  \(f.count)　+\(a) −\(d)"
@@ -683,5 +751,21 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTableV
     func windowWillClose(_ notification: Notification) {
         loader?.cancel()
         NSApp.terminate(nil)
+    }
+}
+
+/// ファイル・フォルダのドロップを受けるウインドウ
+final class DropWindow: NSWindow, NSDraggingDestination {
+    var onDropFile: ((String) -> Void)?
+
+    private func path(_ info: NSDraggingInfo) -> String? {
+        let urls = info.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]
+        return urls?.first?.path
+    }
+    func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { path(sender) != nil ? .generic : [] }
+    func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        guard let p = path(sender) else { return false }
+        onDropFile?(p)
+        return true
     }
 }
