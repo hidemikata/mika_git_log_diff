@@ -678,7 +678,9 @@ final class DiffWindow: NSWindow {
     override func sendEvent(_ event: NSEvent) {
         if event.type == .keyDown, let ctl = windowController as? DiffWindowController {
             let mods = event.modifierFlags.intersection([.command, .control, .option])
-            if event.keyCode == 53 {
+            // IME の変換中は ESC を変換取消に使わせる
+            let composing = (firstResponder as? NSTextView)?.hasMarkedText() == true
+            if event.keyCode == 53 && !composing {
                 if !ctl.handleEscape() { close() }
                 return
             }

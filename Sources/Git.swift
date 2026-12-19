@@ -20,6 +20,7 @@ enum Git {
         e["GIT_OPTIONAL_LOCKS"] = "0"
         e["GIT_TERMINAL_PROMPT"] = "0"
         e["GIT_PAGER"] = "cat"
+        e["GIT_LITERAL_PATHSPECS"] = "1"   // [id].tsx や *.md を glob と解釈させない
         e["PAGER"] = "cat"
         for k in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] { e.removeValue(forKey: k) }
         return e

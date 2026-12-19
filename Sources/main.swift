@@ -53,6 +53,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return
             }
             m.window?.delegate = nil
+            m.shutdown()
             m.close()
         }
         let m = MainWindowController(repo: repo)
